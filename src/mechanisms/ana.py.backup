@@ -1,0 +1,164 @@
+# -*- coding: utf-8 -*-
+"""ana.py — Mecanismo ANA (Anastomosis fúngica, propuesto)."""
+
+import time
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.csgraph as csg
+
+from ..esn_core import run_reservoir, ridge_fit, rescale_spectral, ALPHA, BETA_RIDGE, RHO_TARGET
+from ..metrics import compute_tau_rls, nrmse
+
+
+# Constantes ANA (valores por defecto)
+T_COA = 500
+TRAIN_START = 2000
+TRAIN_END = 7000
+TEST_START = 7000
+TEST_END = 10000
+
+
+def mechanism_ana(W_prime, Win_prime, X_train, Y_train, X_test, Y_test,
+                  alive, N_prime, E_prime, K_rec, nrmse_pre,
+                  seed, U_full, X_pre_full, 
+                  lambda_ana=0.5, gamma=0.5, coa_mode="standard", **kw):
+    """ANA — Anastomosis fúngica (propuesto).
+    
+    Args:
+        lambda_ana: Peso del costo topológico (default: 0.5)
+        gamma: Escala de los pesos de aristas nuevas (default: 0.5)
+        coa_mode: Modo de cálculo de coactividad (default: "standard")
+            - "standard": C = corrcoef(X_coa) — comportamiento original
+            - "referenced": Sustrae promedio instantáneo (common-average referencing)
+            - "decorrelated": Sustrae regresión lineal contra input u(t)
+    """
+    rng = np.random.default_rng(seed + 7000)
+
+    t0 = time.perf_counter()
+
+    # ── Fase 1: Coactividad ──────────────────────────────────────
+    # Últimos T_COA estados pre-daño de las neuronas SUPERVIVIENTES
+    X_coa = X_pre_full[-T_COA:]  # (T_COA, N')
+    
+    # Aplicar el modo de coactividad seleccionado
+    if coa_mode == "standard":
+        # Comportamiento original — debe ser bit-idéntico
+        C = np.corrcoef(X_coa, rowvar=False)  # (N', N')
+    
+    elif coa_mode == "referenced":
+        # Common-average referencing: sustrae el promedio instantáneo
+        X_ref = X_coa - np.mean(X_coa, axis=1, keepdims=True)
+        C = np.corrcoef(X_ref, rowvar=False)
+    
+    elif coa_mode == "decorrelated":
+        # Input decorrelation: sustrae regresión lineal contra u(t)
+        # Extraer el input correspondiente al mismo segmento de tiempo
+        U_coa = U_full[TRAIN_END - T_COA:TRAIN_END]  # (T_COA, K_in)
+        
+        # Para cada neurona superviviente, ajustar x(t) ~ a + b*u(t) y usar residuos
+        X_res = np.zeros_like(X_coa)
+        for j in range(N_prime):
+            x_j = X_coa[:, j]
+            # Diseño: [1, u(t)] — usamos la primera dimensión del input
+            # (asumiendo que el driver principal es u[:,0])
+            u_t = U_coa[:, 0]
+            design = np.column_stack([np.ones(T_COA), u_t])
+            # Regresión lineal: x_j = a + b*u_t + residuo
+            coeffs, _, _, _ = np.linalg.lstsq(design, x_j, rcond=None)
+            x_j_pred = design @ coeffs
+            X_res[:, j] = x_j - x_j_pred
+        
+        C = np.corrcoef(X_res, rowvar=False)
+    
+    else:
+        raise ValueError(f"coa_mode desconocido: {coa_mode}")
+    
+    C = np.nan_to_num(C, nan=0.0)
+
+    # ── Fase 2: Costo topológico ─────────────────────────────────
+    W_d = W_prime.toarray() if sp.issparse(W_prime) else W_prime
+    adj = (W_d != 0)
+    adj_undir = adj | adj.T
+    dist = csg.shortest_path(adj_undir.astype(np.float64),
+                             directed=False, unweighted=True)
+    dist[np.isinf(dist)] = N_prime  # pares desconectados
+
+    # ── Fase 3: Puntuación y selección ───────────────────────────
+    # Solo pares no existentes (ni dirigidos ni su reverso)
+    # Usamos triu para evitar duplicados de pares no dirigidos
+    iu_i, iu_j = np.triu_indices(N_prime, k=1)
+    mask_cand = ~adj_undir[iu_i, iu_j]
+    cand_i = iu_i[mask_cand]
+    cand_j = iu_j[mask_cand]
+
+    scores = np.abs(C[cand_i, cand_j]) * np.exp(
+        -lambda_ana * dist[cand_i, cand_j])
+
+    if len(scores) > K_rec and K_rec > 0:
+        top_idx = np.argpartition(-scores, K_rec)[:K_rec]
+        top_idx = top_idx[np.argsort(-scores[top_idx])]
+    elif K_rec > 0:
+        top_idx = np.argsort(-scores)
+    else:
+        top_idx = np.array([], dtype=int)
+
+    sel_i = cand_i[top_idx]
+    sel_j = cand_j[top_idx]
+
+    # ── Fase 4a: Orientación ─────────────────────────────────────
+    X_t = X_coa[:-1]   # (T_COA-1, N')
+    X_t1 = X_coa[1:]   # (T_COA-1, N')
+    X_t_c = X_t - np.mean(X_t, axis=0, keepdims=True)
+    X_t1_c = X_t1 - np.mean(X_t1, axis=0, keepdims=True)
+    std_t = np.std(X_t, axis=0) + 1e-30
+    std_t1 = np.std(X_t1, axis=0) + 1e-30
+
+    cov_ij = np.mean(X_t_c[:, sel_i] * X_t1_c[:, sel_j], axis=0)
+    cov_ji = np.mean(X_t_c[:, sel_j] * X_t1_c[:, sel_i], axis=0)
+    rho_ij = cov_ij / (std_t[sel_i] * std_t1[sel_j])
+    rho_ji = cov_ji / (std_t[sel_j] * std_t1[sel_i])
+
+    orient_fwd = rho_ij > rho_ji
+    rows = np.where(orient_fwd, sel_i, sel_j)
+    cols = np.where(orient_fwd, sel_j, sel_i)
+
+    # ── Fase 4b: Pesos ──────────────────────────────────────────
+    xis = rng.uniform(0.5, 1.0, size=len(sel_i))
+    weights = gamma * C[sel_i, sel_j] * xis
+
+    # Construir W reparado
+    W_add = np.zeros((N_prime, N_prime), dtype=np.float64)
+    if len(rows) > 0:
+        for idx in range(len(rows)):
+            W_add[rows[idx], cols[idx]] = weights[idx]
+
+    W_rep_d = W_d + W_add
+    W_rep_sp = sp.csr_matrix(W_rep_d)
+
+    # ── Reescalado espectral ─────────────────────────────────────
+    W_rep_sp, rho_after = rescale_spectral(W_rep_sp, RHO_TARGET)
+    t_rep = time.perf_counter() - t0
+
+    # Re-ejecutar con W reparado
+    X_train_rep = run_reservoir(W_rep_sp, Win_prime,
+                                U_full[TRAIN_START:TRAIN_END], ALPHA)
+    X_test_rep = run_reservoir(W_rep_sp, Win_prime,
+                               U_full[TEST_START:TEST_END], ALPHA,
+                               x0=X_train_rep[-1])
+
+    Wout = ridge_fit(X_train_rep, Y_train, BETA_RIDGE)
+    Y_pred = X_test_rep @ Wout.T
+    nrmse_post = nrmse(Y_test, Y_pred)
+
+    tau_rec = compute_tau_rls(X_test_rep, Y_test, Wout, nrmse_pre)
+
+    return {
+        "W_rep": W_rep_sp,
+        "Wout": Wout,
+        "NRMSE_post": nrmse_post,
+        "tau_rec": tau_rec,
+        "t_rep_seg": t_rep,
+        "rho_after": rho_after,
+        "neuronas_aisladas": 0,
+        "memoria_neuronas": N_prime,
+    }

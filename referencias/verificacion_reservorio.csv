@@ -1,0 +1,28 @@
+tarea,verificación,valor
+NARMA-10,Neuronas muertas (std < 1e-6),0
+NARMA-10,Fracción saturada (|x| > 0.99),0.0000e+00
+NARMA-10,Rango efectivo (razón de participación),2.582176
+NARMA-10,Número de condición de X,2.2484e+09
+NARMA-10,Mediana |c_ij| (T_coa=500),0.507584
+NARMA-10,Percentil 95 |c_ij|,0.905357
+NARMA-10,Fracción |c_ij| > 0.5,0.508481
+NARMA-10,Estabilidad ranking Spearman,0.922192
+NARMA-10,ESP: máx dif. post-washout,8.3267e-16
+Mackey-Glass,Neuronas muertas (std < 1e-6),0
+Mackey-Glass,Fracción saturada (|x| > 0.99),0.0000e+00
+Mackey-Glass,Rango efectivo (razón de participación),1.763378
+Mackey-Glass,Número de condición de X,1.2114e+12
+Mackey-Glass,Mediana |c_ij| (T_coa=500),0.670409
+Mackey-Glass,Percentil 95 |c_ij|,0.974790
+Mackey-Glass,Fracción |c_ij| > 0.5,0.654052
+Mackey-Glass,Estabilidad ranking Spearman,0.982276
+Mackey-Glass,ESP: máx dif. post-washout,2.2204e-16
+Lorenz,Neuronas muertas (std < 1e-6),0
+Lorenz,Fracción saturada (|x| > 0.99),0.0000e+00
+Lorenz,Rango efectivo (razón de participación),3.186673
+Lorenz,Número de condición de X,1.0818e+06
+Lorenz,Mediana |c_ij| (T_coa=500),0.373840
+Lorenz,Percentil 95 |c_ij|,0.805693
+Lorenz,Fracción |c_ij| > 0.5,0.344064
+Lorenz,Estabilidad ranking Spearman,0.729120
+Lorenz,ESP: máx dif. post-washout,1.9429e-16
