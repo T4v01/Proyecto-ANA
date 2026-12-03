@@ -101,11 +101,22 @@ def extraer_coactividad_heatmap(X_pre_full, N_prime, lambda_ana, gamma):
     C_partial = -P / np.outer(d, d)
     np.fill_diagonal(C_partial, 1.0)
     
-    # Renderizar heatmap
+    # Renderizar heatmap con CONTRASTE ADAPTATIVO:
+    # las correlaciones parciales son mucho menores que 1 (condicionan sobre
+    # N' neuronas); con vmin=0/vmax=1 fijo la matriz se ve toda negra.
+    Cabs = np.abs(C_partial).copy()
+    np.fill_diagonal(Cabs, 0.0)          # la diagonal (=1) ocultaría el contraste
+    off = Cabs[Cabs > 0]
+    vmax = float(np.percentile(off, 99.5))
+    if vmax <= 0 or not np.isfinite(vmax):
+        vmax = float(off.max()) if off.size else 1.0
+    med = float(np.median(off)); p95 = float(np.percentile(off, 95))
     fig, ax = plt.subplots(figsize=(8, 8))
-    im = ax.imshow(np.abs(C_partial), cmap='hot', vmin=0, vmax=1, aspect='auto')
-    ax.set_title(f'Coactividad |c_ij| (modo: partial)\nλ={lambda_ana}, γ={gamma}',
-                 fontsize=10, fontweight='bold')
+    im = ax.imshow(Cabs, cmap='hot', vmin=0, vmax=vmax, aspect='auto')
+    ax.set_title(f'Coactividad |c_ij| (modo: partial)\n'
+                 f'λ={lambda_ana}, γ={gamma} — escala adaptativa (max={vmax:.3f})\n'
+                 f'mediana={med:.4f}, p95={p95:.4f}',
+                 fontsize=9, fontweight='bold')
     ax.set_xlabel('neurona j', fontsize=8)
     ax.set_ylabel('neurona i', fontsize=8)
     cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
