@@ -22,6 +22,7 @@ import argparse
 import base64
 from io import BytesIO
 import csv
+import json
 
 import numpy as np
 import scipy.sparse as sp
@@ -132,13 +133,13 @@ def cargar_comparacion_factorial(base_dir):
             tarea = row['tarea']
             mech = row['mecanismo']
             danio = float(row['nivel_danio'])
-            nrmse = float(row['mean_NRMSE_post'])
+            nrmse_val = float(row['mean_NRMSE_post'])
             
             if tarea not in comparacion:
                 comparacion[tarea] = {}
             if danio not in comparacion[tarea]:
                 comparacion[tarea][danio] = {}
-            comparacion[tarea][danio][mech] = nrmse
+            comparacion[tarea][danio][mech] = nrmse_val
     
     return comparacion
 
@@ -234,6 +235,141 @@ def extraer_terminal_bitacora(base_dir):
     return lines[-10:]
 
 
+def construir_datos(tarea, danio, semilla):
+    """Ejecuta el pipeline completo y devuelve un dict con todos los datos para la simulación web.
+    
+    Args:
+        tarea: Nombre de la tarea ('mackeyglass', 'narma10', 'lorenz')
+        danio: Fracción de daño (0.1, 0.2, 0.3)
+        semilla: Semilla aleatoria (int)
+    
+    Returns:
+        Dict con claves: base_edges, alive, added_edges, predictions, coactividad_heatmap,
+        metricas, comparacion, terminales, meta
+    """
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    
+    # Cargar dataset
+    dataset = load_task(tarea)
+    U, Y = dataset['inputs'], dataset['targets']
+    K_in = U.shape[1]
+    
+    # Construir reservorio sano
+    W, W_in, _ = build_reservoir(semilla, K_in)
+    rho_sano = compute_rho(W)
+    
+    # Ejecutar sano
+    x0 = np.random.default_rng(semilla).uniform(-0.5, 0.5, N)
+    X_full_sano = run_reservoir(W, W_in, U, ALPHA, x0=x0)
+    X_train = X_full_sano[TRAIN_START:TRAIN_END]
+    X_test = X_full_sano[TEST_START:TEST_END]
+    Y_train = Y[TRAIN_START:TRAIN_END]
+    Y_test = Y[TEST_START:TEST_END]
+    
+    Wout_sano = ridge_fit(X_train, Y_train, BETA_RIDGE)
+    Yp_sano = X_test @ Wout_sano.T
+    nrmse_sano = nrmse(Y_test, Yp_sano)
+    
+    # Aplicar daño
+    W_prime, Win_prime, alive, N_prime, E_prime, K_rec = apply_damage(W, W_in, semilla, danio)
+    rho_danado = compute_rho(W_prime)
+    
+    x0_dam = x0[alive]
+    X_dam_full = run_reservoir(W_prime, Win_prime, U, ALPHA, x0=x0_dam)
+    X_dam_train = X_dam_full[TRAIN_START:TRAIN_END]
+    X_dam_test = X_dam_full[TEST_START:TEST_END]
+    
+    Wout_dam = ridge_fit(X_dam_train, Y_train, BETA_RIDGE)
+    Yp_dam = X_dam_test @ Wout_dam.T
+    nrmse_dam = nrmse(Y_test, Yp_dam)
+    
+    # Reparar con ANA
+    X_pre_full = X_full_sano[:TRAIN_END, :][:, alive]
+    
+    t0_rep = time.perf_counter()
+    result_ana = MECHANISMS['ANA'](
+        W_prime=W_prime, Win_prime=Win_prime,
+        X_train=X_dam_train, Y_train=Y_train,
+        X_test=X_dam_test, Y_test=Y_test,
+        alive=alive, N_prime=N_prime, E_prime=E_prime, K_rec=K_rec,
+        nrmse_pre=nrmse_sano, seed=semilla,
+        U_full=U, Y_full=Y, W_full=W,
+        X_pre_train=None, X_pre_full=X_pre_full,
+        Wout_healthy=None,
+        **ANA_CONFIG
+    )
+    t_rep = time.perf_counter() - t0_rep
+    
+    W_rep = result_ana['W_rep']
+    rho_rep = result_ana['rho_after']
+    tau_rec = result_ana['tau_rec']
+    
+    # Re-ejecutar con W_rep para predicciones
+    X_rep_full = run_reservoir(W_rep, Win_prime, U, ALPHA, x0=x0_dam)
+    X_rep_test = X_rep_full[TEST_START:TEST_END]
+    Yp_rep = X_rep_test @ result_ana['Wout'].T
+    nrmse_rep = nrmse(Y_test, Yp_rep)
+    
+    # Extraer datos del grafo
+    base_edges, alive_list, added_edges = extraer_datos_grafo(W, W_prime, W_rep, alive)
+    
+    # Generar heatmap de coactividad
+    heatmap_b64 = extraer_coactividad_heatmap(X_pre_full, N_prime, 
+                                               ANA_CONFIG['lambda_ana'], 
+                                               ANA_CONFIG['gamma'])
+    
+    # Cargar comparación factorial
+    comparacion = cargar_comparacion_factorial(base_dir)
+    
+    # Capturar terminales
+    terminal_sim = capturar_terminal_simulacion(
+        tarea, semilla, danio, N_prime, E_prime, K_rec,
+        nrmse_sano, nrmse_dam, nrmse_rep, tau_rec, t_rep
+    )
+    terminal_fact = extraer_terminal_factorial(base_dir)
+    terminal_bita = extraer_terminal_bitacora(base_dir)
+    
+    # Ensamblar paquete de datos
+    return {
+        'base_edges': base_edges,
+        'alive': alive_list,
+        'added_edges': added_edges,
+        'predictions': {
+            'Y_test': Y_test[:, -1],
+            'Yp_sana': Yp_sano[:, -1],
+            'Yp_danada': Yp_dam[:, -1],
+            'Yp_rep': Yp_rep[:, -1],
+        },
+        'coactividad_heatmap': heatmap_b64,
+        'metricas': {
+            'nrmse_sano': nrmse_sano,
+            'nrmse_danado': nrmse_dam,
+            'nrmse_reparado': nrmse_rep,
+            'tau_rec': tau_rec,
+            't_rep': t_rep,
+            'rho_danado': rho_danado,
+            'rho_reparado': rho_rep,
+        },
+        'comparacion': comparacion,
+        'terminales': {
+            'simulacion': terminal_sim,
+            'factorial': terminal_fact,
+            'bitacora': terminal_bita,
+        },
+        'meta': {
+            'tarea': tarea,
+            'seed': semilla,
+            'danio_pct': int(danio * 100),
+            'fecha': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'N': N,
+            'N_prime': N_prime,
+            'E_base': len(base_edges),
+            'E_prime': E_prime,
+            'E_added': len(added_edges),
+        }
+    }
+
+
 def generar_html(datos, out_path):
     """Genera el HTML autosuficiente con todos los datos embebidos."""
     
@@ -245,11 +381,10 @@ def generar_html(datos, out_path):
         'Yp_rep': [round(float(x), 4) for x in datos['predictions']['Yp_rep']],
     }
     
-    # Convert comparacion dict to JSON-safe format
-    import json
     comparacion_json = json.dumps(datos['comparacion'])
     pred_json = json.dumps(pred_data)
     terminales_json = json.dumps(datos['terminales'])
+    alive_json = json.dumps(datos['alive'])
     
     html = f'''<!DOCTYPE html>
 <html lang="es">
@@ -510,7 +645,6 @@ def generar_html(datos, out_path):
     </div>
 
     <div class="content">
-        <!-- Panel: Grafo -->
         <div id="panel-grafo" class="panel active">
             <div class="canvas-container">
                 <div class="chart-title">Grafo del Reservorio ESN — 500 neuronas, ~5043 aristas</div>
@@ -536,13 +670,12 @@ def generar_html(datos, out_path):
                     </div>
                     <div class="legend-item">
                         <div class="legend-color" style="background: #3fb950; height: 4px;"></div>
-                        <span>Arista añadida (ANA)</span>
+        <span>Arista añadida (ANA)</span>
                     </div>
                 </div>
             </div>
         </div>
 
-        <!-- Panel: Predicciones -->
         <div id="panel-predicciones" class="panel">
             <div class="canvas-container">
                 <div class="chart-title">Predicciones en Segmento de Prueba (3000 pasos)</div>
@@ -568,7 +701,6 @@ def generar_html(datos, out_path):
             </div>
         </div>
 
-        <!-- Panel: Coactividad -->
         <div id="panel-coactividad" class="panel">
             <div class="canvas-container">
                 <div class="chart-title">Matriz de Coactividad — Entrada para ANA</div>
@@ -580,7 +712,6 @@ def generar_html(datos, out_path):
             </div>
         </div>
 
-        <!-- Panel: Comparación -->
         <div id="panel-comparacion" class="panel">
             <div class="canvas-container">
                 <div class="chart-title">Comparación con Otros Mecanismos (Medias Factoriales)</div>
@@ -603,7 +734,6 @@ def generar_html(datos, out_path):
             </div>
         </div>
 
-        <!-- Panel: Terminales -->
         <div id="panel-terminales" class="panel">
             <div class="canvas-container">
                 <div class="chart-title">💻 Corrida en Vivo — Pipeline Completo</div>
@@ -627,17 +757,15 @@ def generar_html(datos, out_path):
     </div>
 
     <script>
-        // ============ DATOS EMBEBIDOS ============
         const DATA = {{
             base_edges: {datos['base_edges']},
-            alive: {json.dumps(datos['alive'])},
+            alive: {alive_json},
             added_edges: {datos['added_edges']},
             predictions: {pred_json},
             comparacion: {comparacion_json},
             terminales: {terminales_json}
         }};
 
-        // ============ TABS ============
         document.querySelectorAll('.tab').forEach(tab => {{
             tab.addEventListener('click', () => {{
                 document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -647,25 +775,21 @@ def generar_html(datos, out_path):
             }});
         }});
 
-        // ============ GRAFO ============
         const grafoCanvas = document.getElementById('grafoCanvas');
         const grafoCtx = grafoCanvas.getContext('2d');
         let grafoState = 'sano';
         let nodes = [];
-        let edges = [];
         let viewOffset = {{ x: 0, y: 0 }};
         let viewScale = 1;
         let isDragging = false;
         let dragStart = {{ x: 0, y: 0 }};
 
-        // Inicializar nodos (layout force-directed simple)
         function initGrafo() {{
             const N = 500;
             const W = grafoCanvas.width;
             const H = grafoCanvas.height;
             nodes = [];
             
-            // Posiciones iniciales aleatorias
             for (let i = 0; i < N; i++) {{
                 nodes.push({{
                     id: i,
@@ -677,13 +801,10 @@ def generar_html(datos, out_path):
                 }});
             }}
             
-            // Simulación de fuerzas (simplificada, 200 iteraciones)
-            const k = 10;
             const repulsion = 1500;
             const damping = 0.9;
             
             for (let iter = 0; iter < 200; iter++) {{
-                // Repulsión entre todos los nodos
                 for (let i = 0; i < N; i++) {{
                     for (let j = i + 1; j < N; j++) {{
                         const dx = nodes[j].x - nodes[i].x;
@@ -699,7 +820,6 @@ def generar_html(datos, out_path):
                     }}
                 }}
                 
-                // Atracción por aristas
                 for (const [i, j, w] of DATA.base_edges) {{
                     const dx = nodes[j].x - nodes[i].x;
                     const dy = nodes[j].y - nodes[i].y;
@@ -713,14 +833,11 @@ def generar_html(datos, out_path):
                     nodes[j].vy -= fy;
                 }}
                 
-                // Aplicar velocidades
                 for (let i = 0; i < N; i++) {{
                     nodes[i].x += nodes[i].vx;
                     nodes[i].y += nodes[i].vy;
                     nodes[i].vx *= damping;
                     nodes[i].vy *= damping;
-                    
-                    // Límites
                     nodes[i].x = Math.max(20, Math.min(W - 20, nodes[i].x));
                     nodes[i].y = Math.max(20, Math.min(H - 20, nodes[i].y));
                 }}
@@ -733,7 +850,6 @@ def generar_html(datos, out_path):
             grafoCtx.translate(viewOffset.x, viewOffset.y);
             grafoCtx.scale(viewScale, viewScale);
             
-            // Aristas base
             grafoCtx.strokeStyle = 'rgba(88, 166, 255, 0.15)';
             grafoCtx.lineWidth = 0.5;
             for (const [i, j, w] of DATA.base_edges) {{
@@ -745,7 +861,6 @@ def generar_html(datos, out_path):
                 grafoCtx.stroke();
             }}
             
-            // Aristas añadidas (solo en estado reparado)
             if (grafoState === 'reparado') {{
                 grafoCtx.strokeStyle = 'rgba(63, 185, 80, 0.8)';
                 grafoCtx.lineWidth = 1.5;
@@ -757,7 +872,6 @@ def generar_html(datos, out_path):
                 }}
             }}
             
-            // Nodos
             for (let i = 0; i < nodes.length; i++) {{
                 const node = nodes[i];
                 let color = '#58a6ff';
@@ -779,7 +893,6 @@ def generar_html(datos, out_path):
             grafoCtx.restore();
         }}
 
-        // Controles de grafo
         document.querySelectorAll('.btn[data-state]').forEach(btn => {{
             btn.addEventListener('click', () => {{
                 document.querySelectorAll('.btn[data-state]').forEach(b => b.classList.remove('active'));
@@ -789,7 +902,6 @@ def generar_html(datos, out_path):
             }});
         }});
 
-        // Pan & Zoom
         grafoCanvas.addEventListener('wheel', (e) => {{
             e.preventDefault();
             const delta = e.deltaY > 0 ? 0.9 : 1.1;
@@ -813,7 +925,6 @@ def generar_html(datos, out_path):
         grafoCanvas.addEventListener('mouseup', () => {{ isDragging = false; }});
         grafoCanvas.addEventListener('mouseleave', () => {{ isDragging = false; }});
 
-        // ============ PREDICCIONES ============
         const predCanvas = document.getElementById('predCanvas');
         const predCtx = predCanvas.getContext('2d');
         
@@ -835,7 +946,6 @@ def generar_html(datos, out_path):
             
             predCtx.clearRect(0, 0, W, H);
             
-            // Rango Y
             let allVals = [];
             if (checks.objetivo) allVals.push(...data.Y_test);
             if (checks.sano) allVals.push(...data.Yp_sana);
@@ -847,7 +957,6 @@ def generar_html(datos, out_path):
             const yMax = Math.max(...allVals);
             const yRange = yMax - yMin;
             
-            // Ejes
             predCtx.strokeStyle = '#30363d';
             predCtx.lineWidth = 1;
             predCtx.beginPath();
@@ -856,7 +965,6 @@ def generar_html(datos, out_path):
             predCtx.lineTo(W - margin.right, H - margin.bottom);
             predCtx.stroke();
             
-            // Grid
             predCtx.strokeStyle = '#21262d';
             for (let i = 0; i <= 5; i++) {{
                 const y = margin.top + (plotH / 5) * i;
@@ -866,7 +974,6 @@ def generar_html(datos, out_path):
                 predCtx.stroke();
             }}
             
-            // Labels
             predCtx.fillStyle = '#8b949e';
             predCtx.font = '11px monospace';
             predCtx.textAlign = 'right';
@@ -876,7 +983,6 @@ def generar_html(datos, out_path):
                 predCtx.fillText(val.toFixed(2), margin.left - 10, y + 4);
             }}
             
-            // Función para dibujar línea
             function drawLine(values, color, width) {{
                 predCtx.strokeStyle = color;
                 predCtx.lineWidth = width;
@@ -890,7 +996,6 @@ def generar_html(datos, out_path):
                 predCtx.stroke();
             }}
             
-            // Dibujar series
             if (checks.sano) drawLine(data.Yp_sana, '#58a6ff', 1);
             if (checks.danado) drawLine(data.Yp_danada, '#9e9e9e', 1);
             if (checks.reparado) drawLine(data.Yp_rep, '#3fb950', 1.5);
@@ -901,7 +1006,6 @@ def generar_html(datos, out_path):
             document.getElementById(id).addEventListener('change', drawPredicciones);
         }});
 
-        // ============ COMPARACIÓN ============
         const compCanvas = document.getElementById('compCanvas');
         const compCtx = compCanvas.getContext('2d');
         
@@ -920,13 +1024,11 @@ def generar_html(datos, out_path):
             
             compCtx.clearRect(0, 0, W, H);
             
-            // Título
             compCtx.fillStyle = '#c9d1d9';
             compCtx.font = 'bold 14px sans-serif';
             compCtx.textAlign = 'center';
             compCtx.fillText(`NRMSE por Mecanismo — ${{tarea}} — Daño: ${{(danio*100).toFixed(0)}}%`, W / 2, 30);
             
-            // Ejes
             const yMax = Math.max(...valores) * 1.1;
             compCtx.strokeStyle = '#30363d';
             compCtx.lineWidth = 1;
@@ -936,7 +1038,6 @@ def generar_html(datos, out_path):
             compCtx.lineTo(W - margin.right, H - margin.bottom);
             compCtx.stroke();
             
-            // Barras
             const barWidth = plotW / mecanismos.length * 0.7;
             const spacing = plotW / mecanismos.length;
             const colors = ['#78909c', '#e53935', '#ffa726', '#ab47bc', '#5c6bc0', '#43a047'];
@@ -950,7 +1051,6 @@ def generar_html(datos, out_path):
                 compCtx.fillStyle = colors[i];
                 compCtx.fillRect(x, y, barWidth, barH);
                 
-                // Etiquetas
                 compCtx.fillStyle = '#c9d1d9';
                 compCtx.font = '12px sans-serif';
                 compCtx.textAlign = 'center';
@@ -958,7 +1058,6 @@ def generar_html(datos, out_path):
                 compCtx.fillText(val.toFixed(3), x + barWidth / 2, y - 5);
             }});
             
-            // Label Y
             compCtx.save();
             compCtx.translate(20, H / 2);
             compCtx.rotate(-Math.PI / 2);
@@ -972,12 +1071,10 @@ def generar_html(datos, out_path):
         document.getElementById('select-tarea').addEventListener('change', drawComparacion);
         document.getElementById('select-danio').addEventListener('change', drawComparacion);
 
-        // ============ TERMINALES ============
         document.getElementById('terminal-simulacion').textContent = DATA.terminales.simulacion.join('\\n');
         document.getElementById('terminal-factorial').textContent = DATA.terminales.factorial.join('\\n');
         document.getElementById('terminal-bitacora').textContent = DATA.terminales.bitacora.join('\\n');
 
-        // ============ INIT ============
         initGrafo();
         drawGrafo();
         drawPredicciones();
@@ -1008,125 +1105,8 @@ def main():
     
     t_start = time.perf_counter()
     
-    # Cargar dataset
-    print('\n[1/8] Cargando dataset...')
-    dataset = load_task(args.tarea)
-    U, Y = dataset['inputs'], dataset['targets']
-    K_in = U.shape[1]
-    
-    # Construir reservorio sano
-    print('[2/8] Construyendo reservorio sano...')
-    W, W_in, _ = build_reservoir(args.semilla, K_in)
-    rho_sano = compute_rho(W)
-    
-    # Ejecutar sano
-    print('[3/8] Ejecutando reservorio sano...')
-    x0 = np.random.default_rng(args.semilla).uniform(-0.5, 0.5, N)
-    X_full_sano = run_reservoir(W, W_in, U, ALPHA, x0=x0)
-    X_train = X_full_sano[TRAIN_START:TRAIN_END]
-    X_test = X_full_sano[TEST_START:TEST_END]
-    Y_train = Y[TRAIN_START:TRAIN_END]
-    Y_test = Y[TEST_START:TEST_END]
-    
-    Wout_sano = ridge_fit(X_train, Y_train, BETA_RIDGE)
-    Yp_sano = X_test @ Wout_sano.T
-    nrmse_sano = nrmse(Y_test, Yp_sano)
-    
-    # Aplicar daño
-    print(f'[4/8] Aplicando daño ({int(args.danio*100)}%)...')
-    W_prime, Win_prime, alive, N_prime, E_prime, K_rec = apply_damage(W, W_in, args.semilla, args.danio)
-    rho_danado = compute_rho(W_prime)
-    
-    x0_dam = x0[alive]
-    X_dam_full = run_reservoir(W_prime, Win_prime, U, ALPHA, x0=x0_dam)
-    X_dam_train = X_dam_full[TRAIN_START:TRAIN_END]
-    X_dam_test = X_dam_full[TEST_START:TEST_END]
-    
-    Wout_dam = ridge_fit(X_dam_train, Y_train, BETA_RIDGE)
-    Yp_dam = X_dam_test @ Wout_dam.T
-    nrmse_dam = nrmse(Y_test, Yp_dam)
-    
-    # Reparar con ANA
-    print('[5/8] Reparando con ANA...')
-    X_pre_full = X_full_sano[:TRAIN_END, :][:, alive]
-    
-    t0_rep = time.perf_counter()
-    result_ana = MECHANISMS['ANA'](
-        W_prime=W_prime, Win_prime=Win_prime,
-        X_train=X_dam_train, Y_train=Y_train,
-        X_test=X_dam_test, Y_test=Y_test,
-        alive=alive, N_prime=N_prime, E_prime=E_prime, K_rec=K_rec,
-        nrmse_pre=nrmse_sano, seed=args.semilla,
-        U_full=U, Y_full=Y, W_full=W,
-        X_pre_train=None, X_pre_full=X_pre_full,
-        Wout_healthy=None,
-        **ANA_CONFIG
-    )
-    t_rep = time.perf_counter() - t0_rep
-    
-    W_rep = result_ana['W_rep']
-    rho_rep = result_ana['rho_after']
-    tau_rec = result_ana['tau_rec']
-    
-    # Re-ejecutar con W_rep para predicciones
-    X_rep_full = run_reservoir(W_rep, Win_prime, U, ALPHA, x0=x0_dam)
-    X_rep_test = X_rep_full[TEST_START:TEST_END]
-    Yp_rep = X_rep_test @ result_ana['Wout'].T
-    nrmse_rep = nrmse(Y_test, Yp_rep)
-    
-    # Extraer datos
-    print('[6/8] Extrayendo datos del grafo...')
-    base_edges, alive_list, added_edges = extraer_datos_grafo(W, W_prime, W_rep, alive)
-    
-    print('[7/8] Generando heatmap de coactividad...')
-    heatmap_b64 = extraer_coactividad_heatmap(X_pre_full, N_prime, 
-                                               ANA_CONFIG['lambda_ana'], 
-                                               ANA_CONFIG['gamma'])
-    
-    print('[8/8] Cargando datos de comparación y terminales...')
-    comparacion = cargar_comparacion_factorial(base_dir)
-    
-    terminal_sim = capturar_terminal_simulacion(
-        args.tarea, args.semilla, args.danio, N_prime, E_prime, K_rec,
-        nrmse_sano, nrmse_dam, nrmse_rep, tau_rec, t_rep
-    )
-    terminal_fact = extraer_terminal_factorial(base_dir)
-    terminal_bita = extraer_terminal_bitacora(base_dir)
-    
-    # Ensamblar paquete de datos
-    datos = {
-        'meta': {
-            'tarea': args.tarea,
-            'seed': args.semilla,
-            'danio_pct': int(args.danio * 100),
-            'fecha': time.strftime('%Y-%m-%d %H:%M:%S')
-        },
-        'base_edges': base_edges,
-        'alive': alive_list,
-        'added_edges': added_edges,
-        'predictions': {
-            'Y_test': Y_test[:, -1],
-            'Yp_sana': Yp_sano[:, -1],
-            'Yp_danada': Yp_dam[:, -1],
-            'Yp_rep': Yp_rep[:, -1],
-        },
-        'coactividad_heatmap': heatmap_b64,
-        'metricas': {
-            'nrmse_sano': nrmse_sano,
-            'nrmse_danado': nrmse_dam,
-            'nrmse_reparado': nrmse_rep,
-            'tau_rec': tau_rec,
-            't_rep': t_rep,
-            'rho_danado': rho_danado,
-            'rho_reparado': rho_rep,
-        },
-        'comparacion': comparacion,
-        'terminales': {
-            'simulacion': terminal_sim,
-            'factorial': terminal_fact,
-            'bitacora': terminal_bita,
-        }
-    }
+    # Usar la función refactorizada
+    datos = construir_datos(args.tarea, args.danio, args.semilla)
     
     # Generar HTML
     out_path = os.path.join(out_dir, 'index.html')
@@ -1141,15 +1121,15 @@ def main():
     print('═' * 60)
     print(f'  Archivo:       {out_path}')
     print(f'  Tamaño:        {file_size_kb} KB')
-    print(f'  Base edges:    {len(base_edges)}')
-    print(f'  Added edges:   {len(added_edges)}')
-    print(f'  Pred points:   {len(Y_test)}')
+    print(f'  Base edges:    {datos["meta"]["E_base"]}')
+    print(f'  Added edges:   {datos["meta"]["E_added"]}')
+    print(f'  Pred points:   {len(datos["predictions"]["Y_test"])}')
     print(f'\n  Métricas:')
-    print(f'    NRMSE sano:     {nrmse_sano:.4f}')
-    print(f'    NRMSE dañado:   {nrmse_dam:.4f}')
-    print(f'    NRMSE reparado: {nrmse_rep:.4f}')
-    print(f'    τ_rec:          {tau_rec:.1f} pasos')
-    print(f'    t_rep:          {t_rep:.3f} s')
+    print(f'    NRMSE sano:     {datos["metricas"]["nrmse_sano"]:.4f}')
+    print(f'    NRMSE dañado:   {datos["metricas"]["nrmse_danado"]:.4f}')
+    print(f'    NRMSE reparado: {datos["metricas"]["nrmse_reparado"]:.4f}')
+    print(f'    τ_rec:          {datos["metricas"]["tau_rec"]:.1f} pasos')
+    print(f'    t_rep:          {datos["metricas"]["t_rep"]:.3f} s')
     print(f'\n  Tiempo total: {t_total:.2f} s')
     print('\n  Abre index.html en cualquier navegador (funciona offline)')
     print('═' * 60)
