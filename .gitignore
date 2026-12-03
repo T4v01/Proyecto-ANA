@@ -24,3 +24,7 @@ logs/*.log
 # OS
 .DS_Store
 Thumbs.db
+
+# Scratch and development files
+resultados_smoke/
+fix_imports.sh

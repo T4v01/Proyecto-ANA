@@ -1,139 +1,122 @@
-# Modelo de reconexión inspirado en la anastomosis fúngica para la tolerancia a fallos en redes de estado de eco (ESN)
+# Proyecto ANA: Mecanismo de reconexión inspirado en anastomosis fúngica para ESN con daño por eliminación de nodos
 
 ## Descripción
 
-Este repositorio contiene la implementación completa del mecanismo ANA (Anastomosis Network Adaptation), un modelo de reconexión inspirado en la anastomosis fúngica para mejorar la tolerancia a fallos en redes de estado de eco (Echo State Networks, ESN).
-
-El proyecto incluye:
-
-- **Núcleo modular ESN** con soporte para múltiples mecanismos de reconexión
-- **Implementación del mecanismo ANA** con configuración calibrada
-- **Protocolo de experimentación reproducible** con seeds controladas
-- **Análisis factorial completo** (1620 corridas) evaluando combinaciones de mecanismos
-- **Pipeline de análisis estadístico** con tests ANOVA y visualizaciones
-- **Suite de pruebas** validando invariantes y propiedades del sistema
+Este repositorio implementa una Echo State Network (ESN) con daño por eliminación de nodos y seis mecanismos de reparación por reconexión, incluyendo ANA (Anastomosis Network Adaptation), inspirado en la anastomosis fúngica. El proyecto evalúa la tolerancia a fallos de cada mecanismo mediante un diseño factorial sobre tres tareas de series temporales.
 
 ## Estructura del repositorio
 
 ```
 .
-├── src/                           # Código fuente principal
-│   ├── esn_core.py               # Implementación base de ESN
-│   ├── datasets.py               # Generadores de series temporales
-│   ├── metrics.py                # Métricas de evaluación (NMSE, MC)
-│   ├── runner.py                 # Orquestador de experimentos
-│   ├── mechanisms/               # Mecanismos de reconexión
-│   │   ├── random_rewiring.py
-│   │   ├── preferential_attachment.py
-│   │   ├── small_world.py
-│   │   └── ana.py               # Mecanismo ANA calibrado
-│   ├── calibracion_ana.py       # Calibración de hiperparámetros ANA
-│   ├── experimento_residuales.py
-│   ├── experimento_ronda2.py
-│   ├── experimento_final_ronda.py
-│   ├── combo_prec.py
-│   ├── analisis_factorial.py    # Diseño factorial completo
-│   ├── diagnostico1.py           # Validación de invariantes
-│   └── graficas_pipeline.py     # Visualizaciones y análisis
-├── tests/                        # Suite de pruebas
-├── datos/                        # Datasets de series temporales
-│   ├── lorenz_seed2026.npz
+├── src/
+│   ├── esn_core.py                      # Núcleo ESN: build_reservoir, run_reservoir, ridge_fit, apply_damage, rescale_spectral
+│   ├── datasets.py                      # Carga de .npz desde datos/
+│   ├── metrics.py                       # nrmse, tau_rec con RLS en línea
+│   ├── runner.py                        # CLI del factorial: --tasks --mechanisms --seeds --damage-levels --out
+│   ├── mechanisms/                      # Mecanismos de reparación (registry MECHANISMS)
+│   │   ├── sr.py                        # Simple Rewiring
+│   │   ├── raft.py                      # Random Attachment From Target
+│   │   ├── ens.py                       # Ensemble
+│   │   ├── cao.py                       # Coactivation
+│   │   ├── ale.py                       # Adaptive Link Enhancement
+│   │   └── ana.py                       # Anastomosis Network Adaptation
+│   ├── calibracion_ana.py               # Calibración de hiperparámetros ANA
+│   ├── experimento_residuales.py        # Análisis de residuales
+│   ├── experimento_ronda2.py            # Segunda ronda de experimentos
+│   ├── experimento_final_ronda.py       # Ronda final de evaluación
+│   ├── combo_prec.py                    # Combinaciones de precisión
+│   ├── analisis_factorial.py            # Análisis estadístico factorial
+│   ├── diagnostico1.py                  # Diagnóstico y validación
+│   └── graficas_pipeline.py             # Visualizaciones
+├── tests/
+│   └── test_invariantes.py              # 10 tests de invariantes del sistema
+├── datos/                               # Datasets con seed 2026
+│   ├── narma10_seed2026.npz
 │   ├── mackeyglass_seed2026.npz
-│   └── narma10_seed2026.npz
-├── resultados/                   # Resultados experimentales (CSVs y gráficas)
-├── referencias/                  # Hashes de referencia y script de verificación
-├── logs/                         # Bitácora y logs de ejecución
-│   └── bitacora.md
-├── requirements.txt              # Dependencias Python
+│   └── lorenz_seed2026.npz
+├── resultados/                          # Resultados experimentales
+├── resultados_factorial/                # Resultados del diseño factorial
+├── referencias/                         # Hashes de referencia y verificación
+├── logs/
+│   └── bitacora.md                      # Bitácora del proyecto
+├── compare_parity.py                    # Script de comparación de paridad
+├── requirements.txt                     # Dependencias Python
 └── README.md
-
 ```
 
-## Protocolo experimental
-
-El proyecto sigue un protocolo de experimentación riguroso y reproducible:
-
-- **Seed de calibración**: 2026 (fija para generación de datasets)
-- **Seeds de evaluación**: 1001-1030 (30 réplicas independientes por configuración)
-- **Seeds de calibración ANA**: 1-10 (exploración de hiperparámetros)
-
-### Configuración ANA calibrada (congelada)
+## Configuración ANA calibrada (congelada)
 
 ```python
 lambda_ana = 0.5          # Equilibrio exploración-explotación
 gamma = 0.25              # Tasa de consolidación
-coa_mode = "partial"      # Modo de coalescencia
+coa_mode = "partial"      # Modo de coalescencia parcial
 budget_scale = 0.25       # Escala de presupuesto de reconexión
 ```
 
-Esta configuración fue determinada mediante calibración sistemática y permanece constante en todos los experimentos finales.
+Esta configuración fue determinada mediante calibración sistemática y permanece constante en todos los experimentos de evaluación.
 
-## Decisiones de diseño
+## Protocolo de seeds
 
-### GPU vs CPU
-
-**Decisión cerrada**: El proyecto utiliza **CPU únicamente**. 
-
-**Razón**: El entrenamiento de ESN con Ridge Regression es un problema analítico (solución cerrada mediante SVD/Cholesky) que no se beneficia de paralelización GPU. NumPy con BLAS optimizado es suficiente para matrices de ~1000×1000. La sobrecarga de transferencia CPU↔GPU y la complejidad de dependencias (CUDA, cuDNN) no justifican el beneficio marginal.
-
-### Datasets
-
-Los tres datasets de series temporales (`lorenz_seed2026.npz`, `mackeyglass_seed2026.npz`, `narma10_seed2026.npz`) están incluidos en el repositorio para garantizar reproducibilidad exacta. Si no estuvieran disponibles localmente, pueden descargarse desde:
-
-**Google Drive ID**: `1MDY9qmiAr390l2hjg-oxBGxAgoCwzscw`
+- **Seed de datos**: 2026 (fija para generación de los tres datasets .npz)
+- **Seeds de desarrollo**: 1-10 (calibración y exploración)
+- **Seeds de evaluación**: 1001-1030 (30 réplicas independientes)
 
 ## Requisitos
 
 - Python 3.8+
-- NumPy
-- SciPy
-- Matplotlib
+- NumPy ≥ 2.0
+- SciPy ≥ 1.10
+- Matplotlib ≥ 3.8
+- pytest ≥ 8.0
 
-Instalar dependencias:
+## Instalación
 
 ```bash
+git clone https://github.com/T4v01/Proyecto-ANA.git
+cd Proyecto-ANA
+python -m venv venv && source venv/bin/activate   # Linux/macOS
+# python -m venv venv ; .\venv\Scripts\Activate.ps1  # Windows PowerShell
 pip install -r requirements.txt
 ```
 
-## Uso
-
-El sistema utiliza un runner modular que acepta comandos para diferentes etapas:
+## Verificación de la instalación
 
 ```bash
-# Ver ayuda general
-PYTHONPATH=src python -m src.runner --help
+# Ejecutar suite de pruebas (10 tests de invariantes)
+PYTHONPATH=src python -m pytest tests/ -q
 
-# Ejecutar calibración ANA
-PYTHONPATH=src python -m src.runner calibrar-ana
-
-# Ejecutar experimento factorial completo
-PYTHONPATH=src python -m src.runner factorial
-
-# Generar gráficas y análisis estadístico
-PYTHONPATH=src python -m src.runner analizar
-
-# Ejecutar suite de pruebas
-python -m pytest tests/
+# Ejecutar experimento de demostración (2 seeds × 1 nivel de daño × 6 mecanismos × 3 tareas = 36 runs)
+PYTHONPATH=src python -m src.runner --seeds 2 --damage-levels 0.20 --out resultados_demo
 ```
 
-## Resultados
+## Uso del runner
 
-Los resultados del análisis factorial (1620 corridas) demuestran:
+El script `src/runner.py` orquesta el diseño factorial completo:
 
-- **Eficacia del mecanismo ANA** en escenarios de fallo catastrófico
-- **Superioridad estadísticamente significativa** sobre mecanismos baseline (Random, Preferential Attachment, Small-World)
-- **Robustez** del modelo calibrado a través de múltiples seeds de evaluación
-- **Invariantes del sistema** validados mediante suite de pruebas
+```bash
+# Ayuda completa
+PYTHONPATH=src python -m src.runner --help
 
-Los archivos CSV con resultados detallados y gráficas de análisis se encuentran en `resultados/` y `resultados_factorial/`.
+# Ejemplo: evaluar todos los mecanismos en las tres tareas con 5 seeds y dos niveles de daño
+PYTHONPATH=src python -m src.runner --tasks narma10 mackeyglass lorenz \
+                                     --mechanisms sr raft ens cao ale ana \
+                                     --seeds 5 \
+                                     --damage-levels 0.15 0.20 \
+                                     --out resultados_custom
 
-## Verificación
+# El runner genera automáticamente:
+# - modelo_esn.npz (reservorio congelado)
+# - resultados_experimento.csv (todas las corridas)
+# - resumen_por_mecanismo.csv (estadísticas agregadas)
+```
 
-El directorio `referencias/` contiene hashes SHA-256 de archivos clave y un script de verificación para garantizar la integridad de los resultados publicados.
+## Decisión sobre GPU
+
+**Decisión cerrada**: el proyecto utiliza **CPU únicamente**. El entrenamiento de ESN con Ridge Regression es un problema analítico (solución cerrada mediante SVD/Cholesky) que no se beneficia de paralelización GPU. NumPy con BLAS optimizado es suficiente para matrices de ~1000×1000.
 
 ## Licencia
 
-Este proyecto es parte de una investigación académica.
+No declarada. Este proyecto es parte de una investigación académica.
 
 ## Autor
 
@@ -141,4 +124,4 @@ Gustavo (T4v01)
 
 ---
 
-**Nota**: Este repositorio documenta el estado final del proyecto tras completar la calibración, experimentación factorial y análisis estadístico. La configuración ANA está congelada y los resultados son reproducibles ejecutando los scripts con las seeds documentadas.
+**Nota**: Los resultados del diseño factorial completo (1620 corridas) se encuentran en `resultados_factorial/`. Los datasets en `datos/` están incluidos para garantizar reproducibilidad exacta.
