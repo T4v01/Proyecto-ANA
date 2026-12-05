@@ -77,3 +77,67 @@ que E2 (lectura congelada) muestre margen.
 ---
 *Protocolo redactado y comprometido el 2026-12-05. Ninguna corrida de la campaña se ha
 ejecutado a la fecha de este commit.*
+
+---
+
+# ENMIENDA v2 (2026-12-05) — anterior a cualquier corrida de la campaña
+
+Las cinco enmiendas siguientes se declaran antes de lanzar la Fase 1. El commit de esta
+enmienda lleva tag `protocolo-fase1-v2`; el protocolo v1 lleva tag `protocolo-fase1-v1`;
+los hashes SHA-256 de los scripts del momento están en `hashes_protocolo_v2.txt`.
+
+## E1-corregida — Control de multiplicidad en los IC de G
+
+La regla "margen si IC_low > 10 %" con ICs al 95 % independientes produce falsos márgenes
+por azar en una familia de ~63 celdas. Se sustituye por:
+
+1. **ICs simultáneos por Bonferroni**: cada celda usa un IC al 1 − 0.05/63 (≈ 99.92 %)
+   para el veredicto primario de margen.
+2. **Regla de coherencia**: un margen solo se declara si, además, al menos una celda
+   vecina (misma tarea con daño o N adyacente en E1; mismo tamaño-n adyacente en E2)
+   también cumple IC_low > 0.10. Si no, la celda se etiqueta **"margen aislado
+   (exploratorio, requiere réplica con otras semillas)"** y no habilita la Fase 2 por sí sola.
+
+## E2-corregida — Regla de β compatible con pocos datos
+
+La validación "últimos 1 000 pasos del entrenamiento" es inviable con n = 100/500.
+Nueva regla: **validación = último 20 % del conjunto de entrenamiento disponible**,
+para todos los tamaños (con n = 100 → últimos 20). El resto de la regla β no cambia
+(grilla log, red intacta ρ=ρ*, argmin de la media, un β por tarea para todos los mecanismos).
+
+## E3-corregida — Los fallos de propiedad de eco son un resultado
+
+Después de dañar y reescalar a ρ* (especialmente N = 100 con 70 % de daño), algunas redes
+pueden perder la propiedad de eco. Tratamiento declarado:
+
+- **Umbral de falla**: `echo_dist_final > 1e-6` (dos estados iniciales que no convergen).
+- Las corridas con falla de eco **NO se excluyen**: su NRMSE_post medido entra en G y su
+  conteo entra en la tasa de fallo de E3. Columna `echo_fallo` en todos los CSV.
+- La **tasa de eco-roto por mecanismo y celda** se reporta: un reparador que produce
+  reservorios divergentes es un mal reparador, y un ρ* que los produce con frecuencia
+  es información sobre el propio ρ*.
+
+## E4-corregida — ρ* afinado por N
+
+ρ* se congeló con N = 500; el óptimo depende del tamaño. **Paso 0 mecánico**: repetir el
+mismo procedimiento (grilla 0.05, red intacta, input 1.2, semillas 3001–3010,
+argmin+IC/centroide de meseta, chequeo de eco obligatorio para ρ ≥ 1) para **N = 100 y
+N = 200**, por tarea. La campaña usa el ρ*(N) de cada tamaño. N = 500 conserva el ρ*
+ya congelado.
+
+## E5-corregida — Techo de lectura congelada, definición cerrada
+
+**Techo congelado = NRMSE de la red intacta (ρ*(N), input 1.2) con su readout original**
+(entrenado sobre la red intacta completa, sin columnas muertas). En la variante congelada
+de E2 **ningún mecanismo re-entrena nada**: los estados dañados/reparados se pasan por los
+pesos originales. Se declara explícitamente que un reescalado a ρ* puede desalinear los
+estados respecto a esos pesos — eso es parte de lo que el escenario mide, no un defecto a
+corregir.
+
+## Nota de limitación (reiterada para E2)
+
+ANA calcula su coactividad con estados **pre-daño** (T_coa = 500). En el escenario de
+pocos datos, esa información privilegiada puede exceder la información del propio
+re-entrenamiento. Si ANA gana en E2 con pocos datos, la ventaja podría ser de información,
+no de mecanismo — limitación declarada de antemano.
+
