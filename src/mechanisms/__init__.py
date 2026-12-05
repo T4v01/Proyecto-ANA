@@ -7,6 +7,7 @@ from .ens import mechanism_ens
 from .cao import mechanism_cao
 from .ale import mechanism_ale
 from .ana import mechanism_ana
+from .sr_rescale import mechanism_sr_rescale
 
 
 MECHANISMS = {
@@ -16,4 +17,5 @@ MECHANISMS = {
     "CAO": mechanism_cao,
     "ALE": mechanism_ale,
     "ANA": mechanism_ana,
+    "SR-RS": mechanism_sr_rescale,
 }
